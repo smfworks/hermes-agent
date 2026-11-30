@@ -15,7 +15,7 @@ import os
 import threading
 import time
 from dataclasses import dataclass, field
-from typing import Any, Callable, Optional
+from typing import Any, Callable, Iterable, Optional
 
 from agent.codex_responses_adapter import _format_responses_error
 from agent.redact import redact_sensitive_text
@@ -217,7 +217,7 @@ class CodexAppServerSession:
         client_factory: Optional[Callable[..., CodexAppServerClient]] = None,
         model: Optional[str] = None, model_provider: Optional[str] = None,
         developer_instructions: Optional[str] = None, resume_thread_id: Optional[str] = None,
-        history_seed: Optional[str] = None,
+        history_seed: Optional[str] = None, restore_env_keys: Optional[Iterable[str]] = None,
     ) -> None:
         self._cwd = cwd or os.getcwd()
         self._codex_bin = codex_bin
@@ -230,6 +230,10 @@ class CodexAppServerSession:
         # reads base_url/env_key itself.
         self._model = (model or "").strip() or None
         self._model_provider = (model_provider or "").strip() or None
+        # Env var names (not values) to put back on the codex spawn after the credential strip.
+        self._restore_env_keys = tuple(
+            key for key in (str(name or "").strip() for name in (restore_env_keys or ())) if key
+        )
         # The tier this thread last received on turn/start; None = codex's own default, never overridden.
         self._service_tier_sent: Any = None
         # Hermes' composed system prompt (SOUL.md, memory, channel overrides). Sent ONCE per thread as
@@ -265,7 +269,10 @@ class CodexAppServerSession:
         if self._thread_id is not None:
             return self._thread_id
         if self._client is None:
-            self._client = self._client_factory(codex_bin=self._codex_bin, codex_home=self._codex_home)
+            self._client = self._client_factory(
+                codex_bin=self._codex_bin, codex_home=self._codex_home,
+                restore_env_keys=self._restore_env_keys or None,
+            )
             self._client.initialize(client_name="hermes", client_title="Hermes Agent", client_version=_get_hermes_version())
         # Permissions are NOT sent on thread/start: codex gates ``thread/start.permissions``
         # behind experimentalApi + a matching ``[permissions]`` table in ~/.codex/config.toml.

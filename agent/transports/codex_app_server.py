@@ -15,7 +15,7 @@ import re
 import subprocess
 import threading
 from dataclasses import dataclass
-from typing import Any, Optional
+from typing import Any, Iterable, Optional
 
 from agent.deadline import kill_process_tree
 from agent.transports.hermes_tools_mcp_server import HERMES_TOOLS_MCP_SERVER_NAME
@@ -80,6 +80,26 @@ def _reap_snapshotted(descendants: list[Any]) -> None:
             child.kill()
 
 
+def _restore_named_credential_env(spawn_env: dict[str, str], names: Optional[Iterable[str]]) -> None:
+    """Put caller-named process env vars back after ``hermes_subprocess_env`` strips them.
+
+    The helper's contract is that a spawn needing one other secret adds only that key
+    back. Named custom providers store codex ``env_key`` as ``HERMES_CUSTOM_<ID>_API_KEY``
+    (or ``HERMES_PROVIDER_*_API_KEY``), which the scrubber removes on every path. Only
+    the names passed in are restored, and only when this process actually has a value.
+    An explicit ``env=`` overlay already in ``spawn_env`` wins.
+    """
+    if not names:
+        return
+    for name in names:
+        key = str(name or "").strip()
+        if not key or key in spawn_env:
+            continue
+        value = os.environ.get(key)
+        if value:
+            spawn_env[key] = value
+
+
 class CodexAppServerClient:
     """Minimal synchronous JSON-RPC 2.0 client for ``codex app-server`` over stdio.
 
@@ -91,6 +111,7 @@ class CodexAppServerClient:
     def __init__(
         self, codex_bin: str = "codex", codex_home: Optional[str] = None,
         extra_args: Optional[list[str]] = None, env: Optional[dict[str, str]] = None,
+        restore_env_keys: Optional[Iterable[str]] = None,
     ) -> None:
         self._codex_bin = codex_bin
         # codex needs LLM provider creds but must not receive Tier-1 Hermes secrets (gateway/GitHub/infra tokens).
@@ -124,6 +145,9 @@ class CodexAppServerClient:
                     cmd += ["-c", f"mcp_servers.{HERMES_TOOLS_MCP_SERVER_NAME}.env.{key}={json.dumps(os.environ[key])}"]
             cmd += ["-c", f'mcp_servers.{HERMES_TOOLS_MCP_SERVER_NAME}.env.{DELEGATED_CHILD_ENV_MARKER}=""']
         spawn_env = delegated_child_subprocess_env(spawn_env)
+        # After the strip (and after the kanban copy, which does not re-add secrets).
+        # Named-provider key_env is the one credential this subprocess is allowed to see.
+        _restore_named_credential_env(spawn_env, restore_env_keys)
         # Kanban workers must write handoff/status to the board DB outside the
         # workspace: keep the sandbox on, add the Kanban root as writable.
         if owned_task:

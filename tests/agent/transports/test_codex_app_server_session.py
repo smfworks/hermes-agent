@@ -122,6 +122,53 @@ class FakeClient:
         self._stderr_tail = list(lines)
 
 
+def test_ensure_started_forwards_restore_env_keys():
+    seen = {}
+    client = FakeClient()
+
+    def factory(**kw):
+        seen.update(kw)
+        return client
+
+    session = CodexAppServerSession(
+        cwd="/tmp",
+        client_factory=factory,
+        restore_env_keys=["HERMES_CUSTOM_DEMO_API_KEY", "  ", ""],
+    )
+    session.ensure_started()
+    assert seen["restore_env_keys"] == ("HERMES_CUSTOM_DEMO_API_KEY",)
+
+
+def test_named_custom_provider_key_env_reads_the_name_only():
+    from hermes_cli.runtime_provider_custom import named_custom_provider_key_env
+
+    config = {
+        "providers": {
+            "demo": {
+                "name": "demo",
+                "base_url": "https://gateway.example/v1",
+                "key_env": "HERMES_CUSTOM_DEMO_API_KEY",
+            }
+        }
+    }
+    assert named_custom_provider_key_env("custom:demo", config=config) == "HERMES_CUSTOM_DEMO_API_KEY"
+    assert named_custom_provider_key_env("missing", config=config) == ""
+
+
+def test_codex_restore_env_keys_only_for_named_custom(monkeypatch):
+    from agent.codex_runtime import _codex_restore_env_keys
+
+    monkeypatch.setattr(
+        "hermes_cli.runtime_provider_custom.named_custom_provider_key_env",
+        lambda name: "HERMES_CUSTOM_DEMO_API_KEY" if name == "custom:demo" else "",
+    )
+    assert _codex_restore_env_keys(type("A", (), {"provider": "openai", "requested_provider": "custom:demo"})()) is None
+    assert _codex_restore_env_keys(type("A", (), {"provider": "custom", "requested_provider": "custom:demo"})()) == [
+        "HERMES_CUSTOM_DEMO_API_KEY"
+    ]
+    assert _codex_restore_env_keys(type("A", (), {"provider": "custom", "requested_provider": "custom:missing"})()) is None
+
+
 def make_session(client: FakeClient, **kwargs) -> CodexAppServerSession:
     return CodexAppServerSession(
         cwd="/tmp",

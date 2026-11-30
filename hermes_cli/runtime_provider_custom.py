@@ -415,6 +415,27 @@ def codex_model_provider_id(requested_provider: str) -> Optional[str]:
     return custom_provider_slug(str(entry.get("name") or ""), str(entry.get("provider_key") or "")).split(":", 1)[1] or None
 
 
+def named_custom_provider_key_env(
+    requested_provider: str, *, config: Optional[dict[str, Any]] = None,
+) -> str:
+    """Env var name on a named custom provider entry, or \"\".
+
+    The name only. The secret stays in the process environment. Codex reads
+    ``env_key`` from its own environment, and the spawn scrubber removes
+    ``HERMES_CUSTOM_*_API_KEY`` / ``HERMES_PROVIDER_*_API_KEY`` unless the
+    caller adds that one name back.
+    """
+    try:
+        entry = _get_named_custom_provider(
+            requested_provider, config=config, resolve_credentials=False,
+        )
+    except Exception:
+        return ""
+    if not isinstance(entry, dict):
+        return ""
+    return _clean(entry.get("key_env") or entry.get("api_key_env"))
+
+
 # ── identity recovery (bare "custom" -> durable ``custom:<name>``) ─────────────────────────
 
 

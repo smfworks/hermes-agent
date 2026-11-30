@@ -328,7 +328,7 @@ class TestSpawnEnvSecretStripping:
     """
 
     @staticmethod
-    def _capture_spawn_env(monkeypatch):
+    def _capture_spawn_env(monkeypatch, **client_kwargs):
         import subprocess
         from agent.transports import codex_app_server as cas
 
@@ -356,7 +356,7 @@ class TestSpawnEnvSecretStripping:
                 pass
 
         monkeypatch.setattr(subprocess, "Popen", FakePopen)
-        client = cas.CodexAppServerClient(codex_bin="codex")
+        client = cas.CodexAppServerClient(codex_bin="codex", **client_kwargs)
         client._closed = True
         return captured["env"]
 
@@ -387,4 +387,24 @@ class TestSpawnEnvSecretStripping:
         monkeypatch.setenv("OPENAI_API_KEY", "sk-codex-needs-this")
         env = self._capture_spawn_env(monkeypatch)
         assert env.get("OPENAI_API_KEY") == "sk-codex-needs-this"
+
+    def test_named_custom_key_env_stays_stripped_unless_restored(self, monkeypatch):
+        """HERMES_CUSTOM_*_API_KEY is an internal secret. Only the one name the
+        caller asks to restore reaches codex. A sibling key stays stripped.
+        """
+        monkeypatch.setenv("HERMES_CUSTOM_DEMO_API_KEY", "s3cret")
+        monkeypatch.setenv("HERMES_CUSTOM_OTHER_API_KEY", "other-secret")
+        monkeypatch.setenv("MY_GATEWAY_API_KEY", "generic-secret")
+
+        stripped = self._capture_spawn_env(monkeypatch)
+        assert "HERMES_CUSTOM_DEMO_API_KEY" not in stripped
+        assert "HERMES_CUSTOM_OTHER_API_KEY" not in stripped
+        assert stripped.get("MY_GATEWAY_API_KEY") == "generic-secret"
+
+        restored = self._capture_spawn_env(
+            monkeypatch, restore_env_keys=["HERMES_CUSTOM_DEMO_API_KEY"],
+        )
+        assert restored.get("HERMES_CUSTOM_DEMO_API_KEY") == "s3cret"
+        assert "HERMES_CUSTOM_OTHER_API_KEY" not in restored
+        assert restored.get("MY_GATEWAY_API_KEY") == "generic-secret"
 

@@ -570,6 +570,20 @@ def _start_codex_thread(agent) -> str:
         return agent._codex_session.ensure_started()
 
 
+def _codex_restore_env_keys(agent) -> list[str] | None:
+    """The named custom provider's ``key_env``, when codex must see that one variable.
+
+    ``hermes_subprocess_env`` strips ``HERMES_CUSTOM_*_API_KEY`` on every spawn.
+    Codex resolves ``env_key`` from its own environment, so the chat spawn has to
+    put that single name back. Other internal secrets stay stripped.
+    """
+    if str(getattr(agent, "provider", "") or "").strip().lower() != "custom":
+        return None
+    from hermes_cli.runtime_provider_custom import named_custom_provider_key_env
+    name = named_custom_provider_key_env(str(getattr(agent, "requested_provider", "") or ""))
+    return [name] if name else None
+
+
 def _codex_model_provider(agent) -> str | None:
     """codex's ``[model_providers.<id>]`` for a named custom provider (``providers.<name>``); None means codex's
     own provider. Only the stable id is sent and codex resolves base_url/env_key itself, so Hermes' credential
@@ -692,6 +706,7 @@ def _ensure_codex_session(agent, messages: list[dict[str, Any]] | None = None) -
         developer_instructions=developer_instructions or None,
         model=_codex_wire_model(agent, model_provider), model_provider=model_provider,
         resume_thread_id=resume_thread_id, history_seed=history_seed,
+        restore_env_keys=_codex_restore_env_keys(agent),
     )
 
 
