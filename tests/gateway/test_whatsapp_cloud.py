@@ -566,6 +566,39 @@ class TestHealth:
         assert body["verify_token_configured"] is False
         assert body["app_secret_configured"] is False
 
+    @pytest.mark.asyncio
+    async def test_health_omits_config_values_and_counters(self):
+        adapter = _make_adapter(
+            verify_token="FAKE-verify-token",
+            app_secret="FAKE-app-secret",
+            phone_number_id="7794189252778687",
+            webhook_path="/custom/webhook",
+        )
+        adapter._accepted_count = 3
+        adapter._duplicate_count = 2
+        adapter._rejected_signature_count = 1
+
+        response = await adapter._handle_health(MagicMock())
+        body = json.loads(response.text)
+
+        assert body["status"] == "ok"
+        assert body["platform"] == Platform.WHATSAPP_CLOUD.value
+        assert body["verify_token_configured"] is True
+        assert body["app_secret_configured"] is True
+        assert "ffmpeg_present" in body
+        for leaked in (
+            "phone_number_id",
+            "webhook_path",
+            "accepted",
+            "duplicates",
+            "rejected_signature",
+        ):
+            assert leaked not in body
+        assert "FAKE-verify-token" not in response.text
+        assert "FAKE-app-secret" not in response.text
+        assert "7794189252778687" not in response.text
+        assert "/custom/webhook" not in response.text
+
 
 # ---------------------------------------------------------------------------
 # Mixin contract — gating still works on the cloud adapter

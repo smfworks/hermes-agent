@@ -725,12 +725,13 @@ class WhatsAppCloudAdapter(WhatsAppBehaviorMixin, BasePlatformAdapter):
 
     # ------------------------------------------------------------------ inbound
     async def _handle_health(self, request: web.Request) -> web.Response:
+        # Unauthenticated. The docs promise config-presence booleans, not values.
         return web.json_response({
-            "status": "ok", "platform": self.platform.value, "phone_number_id": self._phone_number_id,
-            "webhook_path": self._webhook_path, "verify_token_configured": bool(self._verify_token),
-            "app_secret_configured": bool(self._app_secret), "ffmpeg_present": _FFMPEG_PATH is not None,
-            "accepted": self._accepted_count, "duplicates": self._duplicate_count,
-            "rejected_signature": self._rejected_signature_count,
+            "status": "ok",
+            "platform": self.platform.value,
+            "verify_token_configured": bool(self._verify_token),
+            "app_secret_configured": bool(self._app_secret),
+            "ffmpeg_present": _FFMPEG_PATH is not None,
         })
 
     async def _handle_verify(self, request: web.Request) -> web.Response:
