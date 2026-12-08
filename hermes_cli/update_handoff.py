@@ -17,6 +17,7 @@ import json
 import os
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 from typing import Any
@@ -30,18 +31,40 @@ def is_post_swap_child() -> bool:
 
 
 def write_handoff(payload: dict[str, Any]) -> Path:
-    """Persist the post-swap payload beside the receipts (the ROOT home); returns its path."""
+    """Persist the post-swap payload beside the receipts (the ROOT home); returns its path.
+
+    Published with ``os.replace`` so a killed writer leaves a temp file, not a
+    truncated JSON document the next continuation would retry forever.
+    """
     from hermes_constants import get_default_hermes_root
 
     directory = get_default_hermes_root() / "logs" / "update_receipts"
     directory.mkdir(parents=True, exist_ok=True)
     path = directory / f"post_swap_{os.getpid()}.json"
-    path.write_text(json.dumps(payload, indent=2, default=str), encoding="utf-8")
+    fd, tmp_name = tempfile.mkstemp(
+        dir=directory, prefix=f".post_swap_{os.getpid()}.", suffix=".tmp"
+    )
+    tmp = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(json.dumps(payload, indent=2, default=str))
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+        raise
     return path
 
 
 def read_handoff(path: str | Path) -> dict[str, Any]:
-    payload = json.loads(Path(path).read_text(encoding="utf-8-sig"))
+    try:
+        payload = json.loads(Path(path).read_text(encoding="utf-8-sig"))
+    except json.JSONDecodeError as exc:
+        raise ValueError(
+            f"post-swap hand-off {path} is corrupt or truncated: {exc.msg}"
+        ) from exc
     if not isinstance(payload, dict):
         raise ValueError(f"post-swap hand-off {path} is not a JSON object")
     return payload
@@ -73,8 +96,15 @@ def post_swap_command(handoff_path: Path, argv_tail: list[str]) -> list[str]:
     exactly as older releases expect. The takeover child this tree actually
     spawns (see :func:`continue_update_in_fresh_interpreter`) ignores the flag.
     """
-    return [str(post_swap_python()), "-m", "hermes_cli.main", "update", *argv_tail,
-            "--post-swap", str(handoff_path)]
+    return [
+        str(post_swap_python()),
+        "-m",
+        "hermes_cli.main",
+        "update",
+        *argv_tail,
+        "--post-swap",
+        str(handoff_path),
+    ]
 
 
 def post_swap_child_env() -> dict[str, str]:
@@ -88,7 +118,9 @@ def post_swap_child_env() -> dict[str, str]:
     return env
 
 
-def _takeover_request(payload: dict[str, Any], argv_tail: list[str] | None) -> dict[str, Any]:
+def _takeover_request(
+    payload: dict[str, Any], argv_tail: list[str] | None
+) -> dict[str, Any]:
     """Map a historical post-swap payload onto the takeover request schema.
 
     Payloads written before the takeover seam (e.g. release 0.21.3) name the
@@ -98,22 +130,65 @@ def _takeover_request(payload: dict[str, Any], argv_tail: list[str] | None) -> d
     checkout already swapped. New-schema payloads pass through unchanged.
     """
     request = dict(payload)
-    request.setdefault("desktop", bool(payload.get("had_desktop_app_before_update", False)))
+    request.setdefault(
+        "desktop", bool(payload.get("had_desktop_app_before_update", False))
+    )
     request.setdefault("windows_resume", payload.get("windows_gateway_resume"))
     request.setdefault("assume_yes", "--yes" in (argv_tail or []))
     request.setdefault("restart_update", False)
     return request
 
 
-def _continue_legacy_post_swap(handoff_path: str | Path, *, argv_tail: list[str]) -> int:
+def _quarantine_handoff(handoff_path: str | Path) -> str:
+    """Move a bad hand-off aside so the same path cannot crash the next retry.
+
+    Returns the quarantine path, ``"removed"`` when only unlink worked, or
+    ``""`` when the file could not be moved.
+    """
+    source = Path(handoff_path)
+    dest = source.with_name(source.name + ".corrupt")
+    try:
+        os.replace(source, dest)
+    except OSError:
+        try:
+            source.unlink()
+        except OSError:
+            return ""
+        return "removed"
+    return str(dest)
+
+
+def _continue_legacy_post_swap(
+    handoff_path: str | Path, *, argv_tail: list[str]
+) -> int:
     """Complete the command shape shipped before PM owned source updates.
 
     Those releases start the replacement checkout as ``hermes update <flags>
     --post-swap FILE``. The replacement bootstrap calls this before importing
     its PM or CLI graph, then the existing takeover child prepares and finishes
     the update entirely on replacement code.
+
+    A corrupt hand-off used to raise ``JSONDecodeError`` before the file was
+    unlinked, so every retry died the same way. Fail with a clear message and
+    set the file aside instead.
     """
-    payload = read_handoff(handoff_path)
+    try:
+        payload = read_handoff(handoff_path)
+    except ValueError as exc:
+        where = _quarantine_handoff(handoff_path)
+        print(f"  ⚠ {exc}")
+        if where == "removed":
+            print("  Removed the hand-off so a retry is not stuck on it.")
+        elif where:
+            print(f"  Set the hand-off aside at {where} so a retry is not stuck on it.")
+        else:
+            print("  Could not move the hand-off aside; delete it before retrying.")
+        print("  Re-run hermes update if the checkout still needs finishing.")
+        return 1
+    except OSError as exc:
+        print(f"  ⚠ Could not read post-swap hand-off {handoff_path}: {exc}")
+        print("  Re-run hermes update if the checkout still needs finishing.")
+        return 1
     try:
         Path(handoff_path).unlink()
     except OSError:
@@ -124,7 +199,9 @@ def _continue_legacy_post_swap(handoff_path: str | Path, *, argv_tail: list[str]
     return int(code)
 
 
-def continue_update_in_fresh_interpreter(payload: dict[str, Any], *, argv_tail: list[str] | None = None) -> int | None:
+def continue_update_in_fresh_interpreter(
+    payload: dict[str, Any], *, argv_tail: list[str] | None = None
+) -> int | None:
     """Run the post-swap tail in a child interpreter on the pulled code.
 
     The old caller's payload carries the same fields the completion request
@@ -140,7 +217,9 @@ def continue_update_in_fresh_interpreter(payload: dict[str, Any], *, argv_tail: 
     handoff_path = write_handoff(payload)
     request = _takeover_request(payload, argv_tail)
     cmd = post_swap_command(handoff_path, argv_tail or [])
-    print(f"→ Post-swap hand-off: completing the update in a fresh interpreter ({handoff_path})")
+    print(
+        f"→ Post-swap hand-off: completing the update in a fresh interpreter ({handoff_path})"
+    )
     sys.stdout.flush()
     sys.stderr.flush()
     try:
