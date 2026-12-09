@@ -227,17 +227,39 @@ LIVE_RETRY_WAIT_CAP_S = 60.0
 RETRY_AFTER_CAP_S = 600.0
 
 
+def _provider_specific_header_retry_after(payload: Any) -> Optional[float]:
+    """Seconds from ``provider_specific_fields.headers``, or None.
+
+    LiteLLM and OpenAI flex put ``retry-after`` there when the HTTP header is absent.
+    ``retry-after-ms`` in the same map is a bare millisecond count; the seconds parser
+    would treat ``15772`` as ~4 hours, so it is not read.
+    """
+    if not isinstance(payload, dict):
+        return None
+    fields = payload.get("provider_specific_fields")
+    headers = fields.get("headers") if isinstance(fields, dict) else None
+    if not isinstance(headers, dict):
+        return None
+    return parse_retry_after_seconds(headers)
+
+
 def provider_retry_after_seconds(error: Any) -> Optional[float]:
     """Provider-declared cooldown: the ``Retry-After`` header, else a ``retry_after`` body field
-    (top level or nested under ``error``). None when absent, unparseable or zero: a zero or expired
+    (top level or nested under ``error``), else ``retry-after`` under
+    ``provider_specific_fields.headers``. None when absent, unparseable or zero: a zero or expired
     cooldown carries no usable wait, and treating it as one would hot-loop the provider."""
     value = parse_retry_after_seconds(getattr(getattr(error, "response", None), "headers", None))
     if value is None:
         body = getattr(error, "body", None)
         if isinstance(body, dict):
             nested = body.get("error")
-            value = parse_retry_after_seconds((nested if isinstance(nested, dict) else body).get("retry_after"))
+            source = nested if isinstance(nested, dict) else body
+            value = parse_retry_after_seconds(source.get("retry_after"))
             if value is None and isinstance(nested, dict):
                 # A top-level retry_after can coexist with a nested error object.
                 value = parse_retry_after_seconds(body.get("retry_after"))
+            if value is None:
+                value = _provider_specific_header_retry_after(source)
+                if value is None and source is not body:
+                    value = _provider_specific_header_retry_after(body)
     return value if value is not None and value > 0 else None

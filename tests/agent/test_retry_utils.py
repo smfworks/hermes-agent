@@ -165,3 +165,59 @@ class TestParseRetryAfterSeconds:
                 raise RuntimeError("boom")
 
         assert parse_retry_after_seconds(Explosive()) is None
+
+
+def _rate_limit_error(*, headers=None, body=None):
+    return SimpleNamespace(response=SimpleNamespace(headers=headers or {}), body=body)
+
+
+class TestProviderRetryAfterSeconds:
+    def test_nested_provider_specific_headers(self):
+        """LiteLLM / OpenAI flex 429s name the cooldown only under provider_specific_fields."""
+        err = _rate_limit_error(body={
+            "error": {
+                "message": "Rate limit reached",
+                "type": "rate_limit_error",
+                "code": "rate_limit_exceeded",
+                "provider_specific_fields": {
+                    "headers": {"retry-after": "16", "retry-after-ms": "15772"},
+                },
+            }
+        })
+        assert retry_utils.provider_retry_after_seconds(err) == 16.0
+
+    def test_http_retry_after_wins_over_nested_headers(self):
+        err = _rate_limit_error(
+            headers={"Retry-After": "7"},
+            body={"error": {"provider_specific_fields": {"headers": {"retry-after": "16"}}}},
+        )
+        assert retry_utils.provider_retry_after_seconds(err) == 7.0
+
+    def test_retry_after_ms_alone_is_not_treated_as_seconds(self):
+        err = _rate_limit_error(body={
+            "error": {"provider_specific_fields": {"headers": {"retry-after-ms": "15772"}}},
+        })
+        assert retry_utils.provider_retry_after_seconds(err) is None
+
+    def test_zero_or_unparseable_nested_header_is_none(self):
+        zero = _rate_limit_error(body={
+            "error": {"provider_specific_fields": {"headers": {"retry-after": "0"}}},
+        })
+        junk = _rate_limit_error(body={
+            "error": {"provider_specific_fields": {"headers": {"retry-after": "soon"}}},
+        })
+        assert retry_utils.provider_retry_after_seconds(zero) is None
+        assert retry_utils.provider_retry_after_seconds(junk) is None
+
+    def test_body_retry_after_still_wins_over_nested_headers(self):
+        err = _rate_limit_error(body={
+            "error": {
+                "retry_after": 9,
+                "provider_specific_fields": {"headers": {"retry-after": "16"}},
+            },
+        })
+        assert retry_utils.provider_retry_after_seconds(err) == 9.0
+
+    def test_non_dict_provider_fields_do_not_raise(self):
+        err = _rate_limit_error(body={"error": {"provider_specific_fields": "16"}})
+        assert retry_utils.provider_retry_after_seconds(err) is None
